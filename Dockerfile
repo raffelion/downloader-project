@@ -1,3 +1,5 @@
+FROM node:24-bookworm-slim AS node-runtime
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -5,8 +7,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HOME=/tmp
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg nodejs ca-certificates \
+    && apt-get install -y --no-install-recommends ffmpeg ca-certificates libatomic1 \
     && rm -rf /var/lib/apt/lists/*
+
+# yt-dlp's YouTube challenge solver requires Node.js 22 or newer. Debian's
+# nodejs package can lag behind that requirement, so use the official Node 24 binary.
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 
 WORKDIR /app
 

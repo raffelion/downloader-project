@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -708,11 +709,27 @@ async def download_file(job_id: str, background_tasks: BackgroundTasks) -> FileR
 
 @app.get("/api/health")
 async def health_check() -> dict[str, Any]:
+    node_path = shutil.which("node")
+    node_version = None
+    if node_path:
+        try:
+            result = subprocess.run(
+                [node_path, "--version"],
+                capture_output=True,
+                check=True,
+                text=True,
+                timeout=2,
+            )
+            node_version = result.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     return {
         "status": "ok",
         "ffmpeg": Path(get_ffmpeg_path()).name,
         "yt_dlp": yt_dlp.version.__version__,
-        "node": bool(shutil.which("node")),
+        "node": bool(node_path),
+        "node_version": node_version,
         "cookies_configured": bool(get_cookiefile_path()),
     }
 
