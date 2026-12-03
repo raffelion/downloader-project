@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import socket
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -24,8 +25,8 @@ from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-DOWNLOADS_DIR = BASE_DIR / "downloads"
-DOWNLOADS_DIR.mkdir(exist_ok=True)
+DOWNLOADS_DIR = Path(os.environ.get("DOWNLOADS_DIR") or (Path(tempfile.gettempdir()) / "mediatoolkit_downloads"))
+DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 JOB_TTL_SECONDS = 1800  # 30 minutes
 
