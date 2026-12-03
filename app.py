@@ -1,0 +1,662 @@
+import asyncio
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import imageio_ffmpeg
+import yt_dlp
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+DOWNLOADS_DIR = BASE_DIR / "downloads"
+DOWNLOADS_DIR.mkdir(exist_ok=True)
+
+JOB_TTL_SECONDS = 1800  # 30 minutes
+
+app = FastAPI(title="Media Toolkit — MP4 & MP3 Downloader", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+PLATFORM_PATTERNS: list[tuple[str, str, tuple[str, ...]]] = [
+    ("youtube", "YouTube", ("youtube.com", "youtu.be", "youtube-nocookie.com", "music.youtube.com")),
+    ("tiktok", "TikTok", ("tiktok.com", "vt.tiktok.com", "vm.tiktok.com")),
+    ("instagram", "Instagram", ("instagram.com", "instagr.am")),
+    ("twitter", "X (Twitter)", ("twitter.com", "x.com", "t.co")),
+    ("facebook", "Facebook", ("facebook.com", "fb.watch", "fb.com")),
+    ("soundcloud", "SoundCloud", ("soundcloud.com", "on.soundcloud.com")),
+    ("vimeo", "Vimeo", ("vimeo.com", "player.vimeo.com")),
+    ("twitch", "Twitch", ("twitch.tv", "clips.twitch.tv")),
+    ("reddit", "Reddit", ("reddit.com", "redd.it")),
+    ("bilibili", "Bilibili", ("bilibili.com", "b23.tv")),
+    ("dailymotion", "Dailymotion", ("dailymotion.com", "dai.ly")),
+    ("pinterest", "Pinterest", ("pinterest.com", "pin.it")),
+]
+
+
+def get_ffmpeg_path() -> str:
+    """Return path to an available ffmpeg executable."""
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def validate_public_url(raw_url: str) -> str:
+    """Validate that the URL is http(s) and does not point to local/private networks."""
+    url = raw_url.strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="URL tidak boleh kosong.")
+
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="URL harus diawali dengan http:// atau https://")
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise HTTPException(status_code=400, detail="Host URL tidak valid.")
+
+    lowered = hostname.lower()
+    if lowered in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        raise HTTPException(status_code=400, detail="URL lokal tidak diizinkan.")
+
+    try:
+        ip = ipaddress.ip_address(hostname)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            raise HTTPException(status_code=400, detail="IP privat atau lokal tidak diizinkan.")
+    except ValueError:
+        try:
+            resolved_ip = ipaddress.ip_address(socket.gethostbyname(hostname))
+            if resolved_ip.is_private or resolved_ip.is_loopback or resolved_ip.is_link_local:
+                raise HTTPException(status_code=400, detail="Domain mengarah ke alamat lokal.")
+        except socket.gaierror:
+            pass
+
+    return url
+
+
+def detect_platform(url: str, extractor_key: str | None = None) -> dict[str, str]:
+    """Detect platform id and display name from URL and/or yt-dlp extractor."""
+    if extractor_key:
+        ext_lower = extractor_key.lower()
+        for pid, pname, _ in PLATFORM_PATTERNS:
+            if pid in ext_lower:
+                return {"id": pid, "name": pname}
+        if ext_lower not in ("generic",):
+            clean_name = re.sub(r"(?i)(tab|ie|watch|video|clip)$", "", extractor_key).strip()
+            if clean_name:
+                return {"id": ext_lower, "name": clean_name}
+
+    hostname = (urllib.parse.urlparse(url).hostname or "").lower().removeprefix("www.")
+    for pid, pname, domains in PLATFORM_PATTERNS:
+        if any(hostname == d or hostname.endswith(f".{d}") for d in domains):
+            return {"id": pid, "name": pname}
+
+    return {"id": "web", "name": hostname or "Web Video"}
+
+
+def format_duration(seconds: float | int | None) -> str:
+    """Format seconds into MM:SS or HH:MM:SS."""
+    if not seconds or seconds <= 0:
+        return "Live / Unknown"
+    total = int(seconds)
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def format_bytes(size: float | int | None) -> str | None:
+    """Format byte count into human-readable string."""
+    if not size or size <= 0:
+        return None
+    units = ["B", "KB", "MB", "GB"]
+    val = float(size)
+    for unit in units:
+        if val < 1024.0:
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def resolution_label(height: int) -> str:
+    """Return user-friendly resolution label."""
+    labels = {
+        2160: "2160p (4K UHD)",
+        1440: "1440p (2K QHD)",
+        1080: "1080p (Full HD)",
+        720: "720p (HD)",
+        480: "480p (SD)",
+        360: "360p",
+        240: "240p",
+        144: "144p",
+    }
+    return labels.get(height, f"{height}p")
+
+
+def build_mp4_options(formats: list[dict[str, Any]], duration: float | None) -> list[dict[str, Any]]:
+    """Extract unique MP4 resolution options sorted from highest to lowest."""
+    best_audio_size = 0
+    for fmt in formats:
+        if fmt.get("vcodec") == "none" and fmt.get("acodec") not in (None, "none"):
+            size = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+            if size > best_audio_size:
+                best_audio_size = size
+
+    by_height: dict[int, dict[str, Any]] = {}
+    for fmt in formats:
+        vcodec = fmt.get("vcodec")
+        height = fmt.get("height")
+        if not vcodec or vcodec == "none" or not isinstance(height, int) or height <= 0:
+            continue
+
+        # Normalize near-standard heights slightly (e.g., 1088 -> 1080, 722 -> 720)
+        normalized_h = height
+        for std in (2160, 1440, 1080, 720, 480, 360, 240, 144):
+            if abs(height - std) <= 12:
+                normalized_h = std
+                break
+
+        has_audio = fmt.get("acodec") not in (None, "none")
+        size = fmt.get("filesize") or fmt.get("filesize_approx")
+        if not size and fmt.get("tbr") and duration:
+            size = int((fmt["tbr"] * 1000 / 8) * duration)
+        if size and not has_audio and best_audio_size:
+            size += best_audio_size
+
+        fps = fmt.get("fps") or 0
+        tbr = fmt.get("tbr") or 0
+        is_mp4_native = fmt.get("ext") == "mp4"
+
+        candidate = {
+            "quality": str(normalized_h),
+            "height": normalized_h,
+            "label": resolution_label(normalized_h),
+            "fps": int(fps) if fps else None,
+            "ext": "mp4",
+            "estimated_size": format_bytes(size),
+            "_score": (1 if is_mp4_native else 0, 1 if has_audio else 0, tbr),
+        }
+
+        existing = by_height.get(normalized_h)
+        if not existing or candidate["_score"] > existing["_score"]:
+            by_height[normalized_h] = candidate
+
+    options = sorted(by_height.values(), key=lambda item: item["height"], reverse=True)
+    for opt in options:
+        opt.pop("_score", None)
+
+    if not options and any(f.get("vcodec") not in (None, "none") for f in formats):
+        options.append(
+            {
+                "quality": "best",
+                "height": 0,
+                "label": "Best Available (MP4)",
+                "fps": None,
+                "ext": "mp4",
+                "estimated_size": None,
+            }
+        )
+    return options
+
+
+def build_mp3_options(duration: float | None) -> list[dict[str, Any]]:
+    """Build standard MP3 audio quality options with estimated sizes."""
+    bitrates = [
+        ("320", "320 kbps (Studio / Terbaik)"),
+        ("256", "256 kbps (Tinggi)"),
+        ("192", "192 kbps (Standar / Seimbang)"),
+        ("128", "128 kbps (Hemat Ukuran)"),
+    ]
+    options: list[dict[str, Any]] = []
+    for kbps, label in bitrates:
+        est_size = None
+        if duration and duration > 0:
+            est_size = format_bytes((int(kbps) * 1000 / 8) * duration)
+        options.append(
+            {
+                "quality": kbps,
+                "bitrate": int(kbps),
+                "label": label,
+                "ext": "mp3",
+                "estimated_size": est_size,
+            }
+        )
+    return options
+
+
+class InspectRequest(BaseModel):
+    url: str
+
+
+class DownloadRequest(BaseModel):
+    url: str
+    format_type: Literal["mp4", "mp3"]
+    quality: str = Field(default="720", min_length=1, max_length=16)
+
+
+@dataclass
+class JobState:
+    job_id: str
+    status: str = "queued"  # queued | downloading | converting | completed | error
+    percent: float = 0.0
+    stage_label: str = "Menyiapkan antrian..."
+    speed: str | None = None
+    eta: str | None = None
+    downloaded: str | None = None
+    total: str | None = None
+    filename: str | None = None
+    file_path: str | None = None
+    file_size: str | None = None
+    error: str | None = None
+    created_at: float = field(default_factory=time.time)
+    stream_index: int = 0
+
+
+jobs_lock = threading.Lock()
+jobs: dict[str, JobState] = {}
+
+
+def cleanup_old_jobs() -> None:
+    """Remove expired temporary directories and job entries."""
+    now = time.time()
+    expired_ids: list[str] = []
+    with jobs_lock:
+        for jid, state in jobs.items():
+            if now - state.created_at > JOB_TTL_SECONDS:
+                expired_ids.append(jid)
+        for jid in expired_ids:
+            jobs.pop(jid, None)
+
+    for jid in expired_ids:
+        shutil.rmtree(DOWNLOADS_DIR / jid, ignore_errors=True)
+
+    # Also clean orphaned folders on disk
+    for path in DOWNLOADS_DIR.iterdir():
+        if path.is_dir():
+            try:
+                if now - path.stat().st_mtime > JOB_TTL_SECONDS:
+                    shutil.rmtree(path, ignore_errors=True)
+            except OSError:
+                pass
+
+
+def update_job(job_id: str, **kwargs: Any) -> None:
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return
+        for key, value in kwargs.items():
+            setattr(job, key, value)
+
+
+def get_job_snapshot(job_id: str) -> dict[str, Any] | None:
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return None
+        data = asdict(job)
+        data.pop("file_path", None)
+        data.pop("created_at", None)
+        return data
+
+
+def sanitize_filename(name: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    return cleaned[:160] or "media"
+
+
+def run_download_job(job_id: str, url: str, format_type: Literal["mp4", "mp3"], quality: str) -> None:
+    """Execute yt-dlp download and optional FFmpeg conversion in a worker thread."""
+    job_dir = DOWNLOADS_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    ffmpeg_path = get_ffmpeg_path()
+
+    seen_files: set[str] = set()
+
+    def progress_hook(d: dict[str, Any]) -> None:
+        status = d.get("status")
+        filename = d.get("filename", "")
+        if filename and filename not in seen_files:
+            seen_files.add(filename)
+            update_job(job_id, stream_index=len(seen_files))
+
+        if status == "downloading":
+            total_bytes = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            downloaded_bytes = d.get("downloaded_bytes") or 0
+            raw_pct = (downloaded_bytes / total_bytes * 100.0) if total_bytes > 0 else 0.0
+            # Keep room up to 94% for post-processing/FFmpeg merge
+            capped_pct = min(round(raw_pct * 0.94, 1), 94.0)
+
+            speed_val = d.get("speed")
+            eta_val = d.get("eta")
+
+            with jobs_lock:
+                stream_no = jobs[job_id].stream_index if job_id in jobs else 1
+
+            if format_type == "mp4":
+                stage = "Mengunduh video..." if stream_no <= 1 else "Mengunduh audio..."
+            else:
+                stage = "Mengunduh stream audio..."
+
+            update_job(
+                job_id,
+                status="downloading",
+                percent=capped_pct,
+                stage_label=stage,
+                speed=f"{format_bytes(speed_val)}/s" if speed_val else None,
+                eta=f"{int(eta_val)} dtk" if eta_val is not None else None,
+                downloaded=format_bytes(downloaded_bytes),
+                total=format_bytes(total_bytes),
+            )
+        elif status == "finished":
+            update_job(
+                job_id,
+                status="converting",
+                percent=95.0,
+                stage_label="Memproses & menggabungkan dengan FFmpeg..."
+                if format_type == "mp4"
+                else "Mengonversi audio ke MP3 dengan FFmpeg...",
+                speed=None,
+                eta=None,
+            )
+
+    def postprocessor_hook(d: dict[str, Any]) -> None:
+        if d.get("status") == "started":
+            update_job(
+                job_id,
+                status="converting",
+                percent=97.0,
+                stage_label="FFmpeg sedang memfinalisasi file...",
+            )
+
+    ydl_opts: dict[str, Any] = {
+        "outtmpl": str(job_dir / "%(title).120B.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "ffmpeg_location": ffmpeg_path,
+        "progress_hooks": [progress_hook],
+        "postprocessor_hooks": [postprocessor_hook],
+        "restrictfilenames": False,
+        "windowsfilenames": True,
+    }
+
+    if format_type == "mp4":
+        if quality.isdigit():
+            h = int(quality)
+            # Prefer H.264/AAC mp4 for maximum compatibility across players, fallback to any format merged into mp4
+            ydl_opts["format"] = (
+                f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
+                f"bestvideo[height<={h}]+bestaudio/"
+                f"best[height<={h}][ext=mp4]/"
+                f"best[height<={h}]/best"
+            )
+        else:
+            ydl_opts["format"] = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+        ydl_opts["merge_output_format"] = "mp4"
+        ydl_opts["postprocessors"] = [
+            {"key": "FFmpegVideoConvertor", "preferedformat": "mp4"},
+        ]
+    else:
+        bitrate = quality if quality in ("320", "256", "192", "128") else "192"
+        ydl_opts["format"] = "bestaudio/best"
+        ydl_opts["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": bitrate,
+            }
+        ]
+
+    try:
+        update_job(job_id, status="downloading", percent=2.0, stage_label="Menghubungi sumber media...")
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+
+        # Locate resulting file inside job_dir
+        target_ext = f".{format_type}"
+        candidates = [
+            p for p in job_dir.iterdir()
+            if p.is_file() and not p.name.endswith(".part") and not p.name.endswith(".ytdl")
+        ]
+        exact_matches = [p for p in candidates if p.suffix.lower() == target_ext]
+        output_file = exact_matches[0] if exact_matches else (candidates[0] if candidates else None)
+
+        if not output_file or not output_file.exists():
+            raise RuntimeError("File hasil unduhan tidak ditemukan setelah proses selesai.")
+
+        title = sanitize_filename(info.get("title") or output_file.stem)
+        final_name = f"{title}.{format_type}"
+        file_size_bytes = output_file.stat().st_size
+
+        update_job(
+            job_id,
+            status="completed",
+            percent=100.0,
+            stage_label="Selesai! File siap diunduh.",
+            filename=final_name,
+            file_path=str(output_file),
+            file_size=format_bytes(file_size_bytes),
+            speed=None,
+            eta=None,
+        )
+    except yt_dlp.utils.DownloadError as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        update_job(
+            job_id,
+            status="error",
+            stage_label="Gagal mengunduh media",
+            error=f"Gagal mengunduh: {str(exc).splitlines()[-1]}",
+        )
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        update_job(
+            job_id,
+            status="error",
+            stage_label="Terjadi kesalahan",
+            error=str(exc),
+        )
+
+
+@app.post("/api/inspect")
+async def inspect_media(payload: InspectRequest) -> dict[str, Any]:
+    """Fetch video/audio metadata, detect platform, and return MP4/MP3 options."""
+    cleanup_old_jobs()
+    url = validate_public_url(payload.url)
+
+    def _extract() -> dict[str, Any]:
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "skip_download": True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            return ydl.extract_info(url, download=False)
+
+    try:
+        info = await asyncio.to_thread(_extract)
+    except yt_dlp.utils.DownloadError as exc:
+        msg = str(exc).splitlines()[-1] if str(exc) else "Link tidak dapat diakses."
+        raise HTTPException(status_code=400, detail=f"Tidak bisa membaca link: {msg}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Terjadi kesalahan: {exc}") from exc
+
+    if not info:
+        raise HTTPException(status_code=404, detail="Informasi media tidak ditemukan.")
+
+    # Handle playlist-like wrapper if any
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = next((e for e in info["entries"] if e), info)
+
+    formats = info.get("formats") or []
+    duration = info.get("duration")
+    platform = detect_platform(url, info.get("extractor_key") or info.get("extractor"))
+    mp4_options = build_mp4_options(formats, duration)
+    mp3_options = build_mp3_options(duration)
+
+    raw_thumb = info.get("thumbnail") or ""
+    if not raw_thumb and info.get("thumbnails"):
+        raw_thumb = info["thumbnails"][-1].get("url", "")
+
+    return {
+        "url": url,
+        "title": info.get("title") or "Untitled Media",
+        "uploader": info.get("uploader") or info.get("channel") or platform["name"],
+        "duration": duration,
+        "duration_formatted": format_duration(duration),
+        "thumbnail": f"/api/thumbnail?url={urllib.parse.quote(raw_thumb, safe='')}" if raw_thumb else None,
+        "platform": platform,
+        "has_video": len(mp4_options) > 0,
+        "mp4_options": mp4_options,
+        "mp3_options": mp3_options,
+    }
+
+
+@app.get("/api/thumbnail")
+async def proxy_thumbnail(url: str = Query(...)) -> Response:
+    """Proxy thumbnail image so cross-origin hotlink protections do not break previews."""
+    validated_url = validate_public_url(url)
+
+    def _fetch() -> tuple[bytes, str]:
+        req = urllib.request.Request(
+            validated_url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                )
+            },
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            ctype = resp.headers.get("Content-Type", "image/jpeg")
+            if not ctype.startswith("image/"):
+                raise ValueError("URL bukan gambar.")
+            data = resp.read(5 * 1024 * 1024)  # max 5 MB
+            return data, ctype
+
+    try:
+        data, content_type = await asyncio.to_thread(_fetch)
+        return Response(content=data, media_type=content_type, headers={"Cache-Control": "public, max-age=3600"})
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="Thumbnail tidak tersedia.") from exc
+
+
+@app.post("/api/download")
+async def start_download(payload: DownloadRequest) -> dict[str, str]:
+    """Start background download/conversion job and return job_id."""
+    cleanup_old_jobs()
+    url = validate_public_url(payload.url)
+    job_id = uuid.uuid4().hex
+
+    with jobs_lock:
+        jobs[job_id] = JobState(job_id=job_id)
+
+    thread = threading.Thread(
+        target=run_download_job,
+        args=(job_id, url, payload.format_type, payload.quality),
+        daemon=True,
+    )
+    thread.start()
+    return {"job_id": job_id}
+
+
+@app.get("/api/progress/{job_id}")
+async def stream_progress(job_id: str) -> StreamingResponse:
+    """Stream real-time download/conversion progress via Server-Sent Events (SSE)."""
+    if get_job_snapshot(job_id) is None:
+        raise HTTPException(status_code=404, detail="Job tidak ditemukan.")
+
+    async def event_generator():
+        last_payload = ""
+        while True:
+            snapshot = get_job_snapshot(job_id)
+            if snapshot is None:
+                yield f"data: {json.dumps({'status': 'error', 'error': 'Job kedaluwarsa'})}\n\n"
+                break
+
+            serialized = json.dumps(snapshot)
+            if serialized != last_payload:
+                yield f"data: {serialized}\n\n"
+                last_payload = serialized
+
+            if snapshot["status"] in ("completed", "error"):
+                break
+
+            await asyncio.sleep(0.35)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _cleanup_job_after_download(job_id: str) -> None:
+    time.sleep(120)
+    with jobs_lock:
+        jobs.pop(job_id, None)
+    shutil.rmtree(DOWNLOADS_DIR / job_id, ignore_errors=True)
+
+
+@app.get("/api/file/{job_id}")
+async def download_file(job_id: str, background_tasks: BackgroundTasks) -> FileResponse:
+    """Serve the finished MP4 or MP3 file and schedule temporary file cleanup."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="File tidak ditemukan atau sudah kedaluwarsa.")
+        if job.status != "completed" or not job.file_path:
+            raise HTTPException(status_code=400, detail="File belum selesai diproses.")
+        file_path = Path(job.file_path)
+        filename = job.filename or file_path.name
+
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="File sudah dihapus dari server.")
+
+    media_type = "video/mp4" if file_path.suffix.lower() == ".mp4" else "audio/mpeg"
+    background_tasks.add_task(_cleanup_job_after_download, job_id)
+    return FileResponse(
+        path=file_path,
+        filename=filename,
+        media_type=media_type,
+    )
+
+
+@app.get("/api/health")
+async def health_check() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "ffmpeg": Path(get_ffmpeg_path()).name,
+        "yt_dlp": yt_dlp.version.__version__,
+    }
+
+
+STATIC_DIR.mkdir(exist_ok=True)
+app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
