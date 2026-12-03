@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import ipaddress
 import json
 import os
@@ -61,6 +62,66 @@ def get_ffmpeg_path() -> str:
     if system_ffmpeg:
         return system_ffmpeg
     return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+_cookie_lock = threading.Lock()
+_cookie_cache_value: str | None = None
+_cookie_file_path = DOWNLOADS_DIR / "_ytdlp_cookies.txt"
+
+
+def get_cookiefile_path() -> str | None:
+    """Write YTDLP_COOKIES / YTDLP_COOKIES_B64 env var to a temporary cookie file if configured."""
+    global _cookie_cache_value
+    raw = os.environ.get("YTDLP_COOKIES", "").strip()
+    if not raw:
+        b64_val = os.environ.get("YTDLP_COOKIES_B64", "").strip()
+        if b64_val:
+            try:
+                raw = base64.b64decode(b64_val).decode("utf-8", errors="replace").strip()
+            except Exception:
+                raw = ""
+    if not raw:
+        return None
+
+    normalized = raw.replace("\\n", "\n")
+    with _cookie_lock:
+        if _cookie_cache_value != normalized or not _cookie_file_path.exists():
+            _cookie_file_path.write_text(normalized + "\n", encoding="utf-8")
+            _cookie_cache_value = normalized
+    return str(_cookie_file_path)
+
+
+def build_base_ydl_opts() -> dict[str, Any]:
+    """Return shared yt-dlp options configured for both local and cloud container runtimes."""
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "remote_components": ["ejs:github"],
+    }
+    node_path = shutil.which("node")
+    if node_path:
+        opts["js_runtimes"] = {"node": {"path": node_path}}
+    cookiefile = get_cookiefile_path()
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    return opts
+
+
+def format_ydl_error(exc: Exception) -> str:
+    """Format yt-dlp error with actionable context for cloud deployments."""
+    raw = str(exc) or "Link tidak dapat diakses."
+    last_line = raw.splitlines()[-1]
+    lowered = raw.lower()
+    if (
+        ("sign in to confirm" in lowered or "not a bot" in lowered or "only works when logged-in" in lowered)
+        and not get_cookiefile_path()
+    ):
+        return (
+            f"{last_line} — Platform ini membatasi akses anonim dari IP server cloud. "
+            "Admin dapat menambahkan variabel YTDLP_COOKIES (format Netscape cookies.txt) di Railway."
+        )
+    return last_line
 
 
 def validate_public_url(raw_url: str) -> str:
@@ -393,10 +454,8 @@ def run_download_job(job_id: str, url: str, format_type: Literal["mp4", "mp3"], 
             )
 
     ydl_opts: dict[str, Any] = {
+        **build_base_ydl_opts(),
         "outtmpl": str(job_dir / "%(title).120B.%(ext)s"),
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
         "ffmpeg_location": ffmpeg_path,
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [postprocessor_hook],
@@ -469,7 +528,7 @@ def run_download_job(job_id: str, url: str, format_type: Literal["mp4", "mp3"], 
             job_id,
             status="error",
             stage_label="Gagal mengunduh media",
-            error=f"Gagal mengunduh: {str(exc).splitlines()[-1]}",
+            error=f"Gagal mengunduh: {format_ydl_error(exc)}",
         )
     except Exception as exc:
         shutil.rmtree(job_dir, ignore_errors=True)
@@ -489,9 +548,7 @@ async def inspect_media(payload: InspectRequest) -> dict[str, Any]:
 
     def _extract() -> dict[str, Any]:
         ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
+            **build_base_ydl_opts(),
             "skip_download": True,
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -500,8 +557,7 @@ async def inspect_media(payload: InspectRequest) -> dict[str, Any]:
     try:
         info = await asyncio.to_thread(_extract)
     except yt_dlp.utils.DownloadError as exc:
-        msg = str(exc).splitlines()[-1] if str(exc) else "Link tidak dapat diakses."
-        raise HTTPException(status_code=400, detail=f"Tidak bisa membaca link: {msg}") from exc
+        raise HTTPException(status_code=400, detail=f"Tidak bisa membaca link: {format_ydl_error(exc)}") from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Terjadi kesalahan: {exc}") from exc
 
@@ -656,6 +712,8 @@ async def health_check() -> dict[str, Any]:
         "status": "ok",
         "ffmpeg": Path(get_ffmpeg_path()).name,
         "yt_dlp": yt_dlp.version.__version__,
+        "node": bool(shutil.which("node")),
+        "cookies_configured": bool(get_cookiefile_path()),
     }
 
 
