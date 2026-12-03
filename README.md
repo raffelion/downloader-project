@@ -1,3 +1,12 @@
+---
+title: MediaToolkit
+emoji: 🎬
+colorFrom: green
+colorTo: gray
+sdk: docker
+app_port: 8000
+---
+
 # Media Toolkit (mediatoolkit) — Website Downloader MP4 & MP3
 
 Aplikasi web untuk mengunduh video (**MP4**) dan mengekstrak audio (**MP3**) dari berbagai platform (YouTube, TikTok, Instagram, X/Twitter, Facebook, SoundCloud, dan lainnya) dengan deteksi platform otomatis, preview metadata, pilihan resolusi/bitrate, serta progress bar real-time.
