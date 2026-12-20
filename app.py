@@ -203,19 +203,26 @@ def format_bytes(size: float | int | None) -> str | None:
     return f"{val:.2f} TB"
 
 
-def resolution_label(height: int) -> str:
-    """Return user-friendly resolution label."""
-    labels = {
-        2160: "2160p (4K UHD)",
-        1440: "1440p (2K QHD)",
-        1080: "1080p (Full HD)",
-        720: "720p (HD)",
-        480: "480p (SD)",
-        360: "360p",
-        240: "240p",
-        144: "144p",
-    }
-    return labels.get(height, f"{height}p")
+def resolution_label(width: int | None, height: int | None) -> str:
+    """Label landscape formats using their actual dimensions, including cinema crops."""
+    if not width or not height:
+        return f"{width or '?'}×{height or '?'}" if width or height else "Resolusi otomatis"
+
+    dimensions = f"{width}×{height}"
+    # A cinema crop can be shorter than the standard frame. Require a plausible
+    # landscape aspect ratio so portrait and unusually wide formats stay explicit.
+    ratio = width / height
+    if 1.74 <= ratio <= 2.5:
+        for min_width, min_height, label in (
+            (7680, 3072, "8K UHD" if ratio <= 1.85 else "8K"),
+            (3840, 1536, "4K UHD" if ratio <= 1.85 else "4K"),
+            (2560, 1024, "QHD"),
+            (1920, 768, "Full HD"),
+            (1280, 512, "HD"),
+        ):
+            if width >= min_width:
+                return f"{label} ({dimensions})" if height >= min_height else dimensions
+    return dimensions
 
 
 def build_mp4_options(formats: list[dict[str, Any]], duration: float | None) -> list[dict[str, Any]]:
@@ -227,19 +234,15 @@ def build_mp4_options(formats: list[dict[str, Any]], duration: float | None) -> 
             if size > best_audio_size:
                 best_audio_size = size
 
-    by_height: dict[int, dict[str, Any]] = {}
+    by_resolution: dict[str, dict[str, Any]] = {}
     for fmt in formats:
         vcodec = fmt.get("vcodec")
+        width = fmt.get("width")
         height = fmt.get("height")
-        if not vcodec or vcodec == "none" or not isinstance(height, int) or height <= 0:
+        width = width if isinstance(width, int) and width > 0 else None
+        height = height if isinstance(height, int) and height > 0 else None
+        if not vcodec or vcodec == "none" or not (width or height):
             continue
-
-        # Normalize near-standard heights slightly (e.g., 1088 -> 1080, 722 -> 720)
-        normalized_h = height
-        for std in (2160, 1440, 1080, 720, 480, 360, 240, 144):
-            if abs(height - std) <= 12:
-                normalized_h = std
-                break
 
         has_audio = fmt.get("acodec") not in (None, "none")
         size = fmt.get("filesize") or fmt.get("filesize_approx")
@@ -248,25 +251,31 @@ def build_mp4_options(formats: list[dict[str, Any]], duration: float | None) -> 
         if size and not has_audio and best_audio_size:
             size += best_audio_size
 
-        fps = fmt.get("fps") or 0
+        fps = fmt.get("fps")
+        fps = round(float(fps), 3) if isinstance(fps, (int, float)) and fps > 0 else None
+        quality = f"{width or 0}x{height or 0}" + (f"@{fps:g}" if fps else "")
         tbr = fmt.get("tbr") or 0
         is_mp4_native = fmt.get("ext") == "mp4"
 
         candidate = {
-            "quality": str(normalized_h),
-            "height": normalized_h,
-            "label": resolution_label(normalized_h),
-            "fps": int(fps) if fps else None,
+            "quality": quality,
+            "width": width,
+            "height": height,
+            "label": resolution_label(width, height),
+            "fps": fps,
             "ext": "mp4",
             "estimated_size": format_bytes(size),
             "_score": (1 if is_mp4_native else 0, 1 if has_audio else 0, tbr),
         }
 
-        existing = by_height.get(normalized_h)
+        existing = by_resolution.get(quality)
         if not existing or candidate["_score"] > existing["_score"]:
-            by_height[normalized_h] = candidate
+            by_resolution[quality] = candidate
 
-    options = sorted(by_height.values(), key=lambda item: item["height"], reverse=True)
+    options = sorted(by_resolution.values(), key=lambda item: (
+        (item["width"] or 0) * (item["height"] or 0), item["height"] or 0,
+        item["width"] or 0, item["fps"] or 0,
+    ), reverse=True)
     for opt in options:
         opt.pop("_score", None)
 
@@ -316,7 +325,7 @@ class InspectRequest(BaseModel):
 class DownloadRequest(BaseModel):
     url: str
     format_type: Literal["mp4", "mp3"]
-    quality: str = Field(default="720", min_length=1, max_length=16)
+    quality: str = Field(default="720", min_length=1, max_length=32)
 
 
 @dataclass
@@ -465,7 +474,20 @@ def run_download_job(job_id: str, url: str, format_type: Literal["mp4", "mp3"], 
     }
 
     if format_type == "mp4":
-        if quality.isdigit():
+        dimensions = re.fullmatch(r"(\d+)x(\d+)(?:@(\d+(?:\.\d+)?))?", quality)
+        if dimensions:
+            width, height = int(dimensions[1]), int(dimensions[2])
+            filters = (f"[width={width}]" if width else "") + (f"[height={height}]" if height else "")
+            if dimensions[3]:
+                fps = float(dimensions[3])
+                filters += f"[fps>={max(0, fps - 0.001):.3f}][fps<={fps + 0.001:.3f}]"
+            # Match the selected dimensions and frame rate before merging audio.
+            ydl_opts["format"] = (
+                f"bestvideo{filters}[ext=mp4]+bestaudio[ext=m4a]/"
+                f"bestvideo{filters}+bestaudio/"
+                f"best{filters}[ext=mp4]/best{filters}"
+            )
+        elif quality.isdigit():
             h = int(quality)
             # Prefer H.264/AAC mp4 for maximum compatibility across players, fallback to any format merged into mp4
             ydl_opts["format"] = (

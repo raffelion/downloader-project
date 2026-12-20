@@ -155,7 +155,8 @@ function renderQualityOptions() {
   // Ensure selectedQuality exists in current options
   if (!options.some((opt) => opt.quality === selectedQuality)) {
     if (isMp4) {
-      const preferred = options.find((o) => o.quality === "1080") || options.find((o) => o.quality === "720") || options[0];
+      const preferred = options.find((o) => o.width === 1920 && o.height === 1080)
+        || options.find((o) => o.width === 1280 && o.height === 720) || options[0];
       selectedQuality = preferred.quality;
     } else {
       selectedQuality = "192";
@@ -166,21 +167,27 @@ function renderQualityOptions() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `quality-option${opt.quality === selectedQuality ? " selected" : ""}`;
+    btn.setAttribute("aria-pressed", String(opt.quality === selectedQuality));
 
     const badgeText = isMp4
-      ? opt.fps && opt.fps > 30
+      ? opt.fps
         ? `${opt.fps}fps`
         : "MP4"
       : "MP3";
     const sizeText = opt.estimated_size ? `Est. ${opt.estimated_size}` : "Ukuran otomatis";
 
-    btn.innerHTML = `
-      <span class="quality-main">
-        <span>${opt.label}</span>
-        <span class="quality-badge">${badgeText}</span>
-      </span>
-      <span class="quality-sub">${sizeText}</span>
-    `;
+    const main = document.createElement("span");
+    main.className = "quality-main";
+    const label = document.createElement("span");
+    label.textContent = opt.label;
+    const badge = document.createElement("span");
+    badge.className = "quality-badge";
+    badge.textContent = badgeText;
+    main.append(label, badge);
+    const sub = document.createElement("span");
+    sub.className = "quality-sub";
+    sub.textContent = sizeText;
+    btn.append(main, sub);
 
     btn.addEventListener("click", () => {
       selectedQuality = opt.quality;
@@ -196,7 +203,7 @@ function renderQualityOptions() {
 function updateDownloadButtonText() {
   if (!currentMedia) return;
   if (selectedFormat === "mp4") {
-    const label = selectedQuality === "best" ? "Terbaik" : `${selectedQuality}p`;
+    const label = currentMedia.mp4_options?.find((o) => o.quality === selectedQuality)?.label || "Terbaik";
     els.downloadBtnText.textContent = `Download MP4 (${label})`;
   } else {
     els.downloadBtnText.textContent = `Download MP3 (${selectedQuality} kbps)`;
@@ -226,7 +233,7 @@ function renderMediaResult(data) {
 
   els.tabMp4.disabled = !data.has_video;
   selectedFormat = data.has_video ? "mp4" : "mp3";
-  selectedQuality = data.has_video ? "1080" : "192";
+  selectedQuality = data.has_video ? "" : "192";
 
   renderQualityOptions();
   els.resultCard.classList.remove("hidden");
